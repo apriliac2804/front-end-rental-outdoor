@@ -31,8 +31,8 @@
 
             <nav class="topnav" aria-label="Navigasi utama">
                 <button type="button" onclick="goToSection('catalogSection')">Katalog</button>
-                <button type="button" onclick="goToSection('datesSection')">Cara booking</button>
-                <button type="button" onclick="goToSection('siteFoot')">Kontak</button>
+                <button type="button" onclick="toggleBookingGuideModal(true)">Cara booking</button>
+                <button type="button" onclick="toggleContactModal(true)">Kontak</button>
             </nav>
 
             <div class="head-actions">
@@ -175,7 +175,7 @@
             </div>
             <nav class="foot-links" aria-label="Tautan footer">
                 <button type="button" onclick="goToSection('catalogSection')">Katalog</button>
-                <button type="button" onclick="goToSection('datesSection')">Cara booking</button>
+                <button type="button" onclick="toggleBookingGuideModal(true)">Cara booking</button>
                 <button type="button" onclick="handleAuthClick()">Akun</button>
                 <button type="button" onclick="toggleCart(true)">Keranjang</button>
             </nav>
@@ -525,6 +525,7 @@
                     datesApplied = false;
                     document.getElementById('catalogHint').classList.remove('hidden');
                     toast('Tanggal dihapus. Tentukan tanggal lagi sebelum memesan.', 'info');
+                    loadCatalog();
                 }
             }
         }
@@ -625,6 +626,14 @@
             const params = new URLSearchParams({ per_page: 24, sort: sortValue });
             if (search) params.set('search', search);
             if (selectedCategory) params.set('category_id', selectedCategory);
+            if (datesApplied) {
+                const start = document.getElementById('startDate').value;
+                const end = document.getElementById('endDate').value;
+                if (start && end) {
+                    params.set('start_date', start);
+                    params.set('end_date', end);
+                }
+            }
 
             if (catalogAbort) catalogAbort.abort();
             catalogAbort = new AbortController();
@@ -648,6 +657,8 @@
                 renderCategories();
                 renderProducts();
                 updateResultCount(search);
+                clampCartToAvailability();
+                renderCart();
             } catch (err) {
                 if (requestId !== catalogRequest || err.name === 'AbortError') return;
                 products = [];
@@ -690,7 +701,7 @@
 
             grid.innerHTML = products.map((p, index) => {
                 const category = p.category?.name ? titleCase(p.category.name) : 'Perlengkapan';
-                const stock = Number(p.stock ?? 0);
+                const stock = effectiveStock(p);
                 const qty = cartQuantity(p.id);
                 const out = stock <= 0;
                 const flag = out
@@ -725,6 +736,37 @@
             }).join('');
         }
 
+        function effectiveStock(product) {
+            if (!product) return 0;
+            if (product.status && product.status !== 'available') return 0;
+            if (datesApplied && product.available_stock !== undefined && product.available_stock !== null) {
+                return Math.max(0, Number(product.available_stock));
+            }
+            return Math.max(0, Number(product.stock ?? 0));
+        }
+
+        function clampCartToAvailability() {
+            if (!cart.length) return;
+            let changed = false;
+            cart = cart.filter((item) => {
+                const product = productIndex.get(item.id);
+                if (!product) return true;
+                const cap = effectiveStock(product);
+                if (cap <= 0) {
+                    changed = true;
+                    return false;
+                }
+                if (item.quantity > cap) {
+                    item.quantity = cap;
+                    changed = true;
+                }
+                return true;
+            });
+            if (changed) {
+                toast('Keranjang diperbarui mengikuti ketersediaan pada tanggal yang dipilih.', 'info');
+            }
+        }
+
         function cartQuantity(id) {
             return cart.find((x) => x.id === id)?.quantity || 0;
         }
@@ -734,7 +776,7 @@
             if (!card) return;
             const qty = cartQuantity(id);
             const product = productIndex.get(id) || products.find((x) => x.id === id);
-            const stock = Number(product?.stock ?? 0);
+            const stock = effectiveStock(product);
             const value = card.querySelector(`[data-qty-for="${Number(id)}"]`);
             if (value) value.textContent = qty;
             card.classList.toggle('is-selected', qty > 0);
@@ -812,6 +854,7 @@
 
             renderProducts();
             renderCart();
+            loadCatalog();
             toast(`Tanggal diterapkan: ${durationDays} hari.`);
             document.getElementById('catalogSection').scrollIntoView({ behavior: 'smooth', block: 'start' });
         }
@@ -822,13 +865,13 @@
                 return;
             }
             const product = productIndex.get(id) || products.find((x) => x.id === id);
-            if (!product || Number(product.stock) <= 0) return;
+            const stock = effectiveStock(product);
+            if (!product || stock <= 0) return;
 
-            const stock = Number(product.stock);
             const existing = cart.find((x) => x.id === id);
             if (existing) {
                 if (existing.quantity >= stock) {
-                    toast(`Stok ${product.name} tinggal ${stock}.`, 'info');
+                    toast(`Stok ${product.name} pada tanggal ini tinggal ${stock}.`, 'info');
                     return;
                 }
                 existing.quantity++;
@@ -914,8 +957,13 @@
             item.quantity += delta;
             if (item.quantity < 1) {
                 cart = cart.filter((x) => x.id !== id);
-            } else if (product && item.quantity > Number(product.stock)) {
-                item.quantity = Number(product.stock);
+            } else if (product) {
+                const cap = effectiveStock(product);
+                if (cap <= 0) {
+                    cart = cart.filter((x) => x.id !== id);
+                } else if (item.quantity > cap) {
+                    item.quantity = cap;
+                }
             }
             renderCart();
             updateCardQty(id);
@@ -938,7 +986,8 @@
 
             document.getElementById('cartItems').innerHTML = cart.length
                 ? cart.map((item) => {
-                    const stock = Number(productIndex.get(item.id)?.stock ?? item.stock ?? 0);
+                    const indexed = productIndex.get(item.id);
+                    const stock = indexed ? effectiveStock(indexed) : Number(item.available_stock ?? item.stock ?? 0);
                     return `
                     <div class="cart-line">
                         <img class="cart-thumb" src="${esc(item.image_url || 'https://placehold.co/80x80?text=Alat')}" alt="">
@@ -2139,6 +2188,169 @@
         }
 
         init();
+    </script>
+    <!-- Contact Us Modal -->
+    <div id="contactModal" onclick="if(event.target===this) toggleContactModal(false)" style="display:none;position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,0.72);backdrop-filter:blur(6px);align-items:center;justify-content:center;padding:16px;overflow-y:auto;">
+        <div style="position:relative;width:100%;max-width:860px;max-height:92vh;overflow-y:auto;border-radius:18px;background:#1E2024;color:#e5e7eb;box-shadow:0 25px 50px -12px rgba(0,0,0,0.6);border:1px solid rgba(255,255,255,0.08);">
+            <button type="button" onclick="toggleContactModal(false)" aria-label="Tutup" style="position:absolute;top:14px;right:14px;z-index:20;width:36px;height:36px;border-radius:9999px;background:rgba(0,0,0,0.55);color:#fff;border:1px solid rgba(255,255,255,0.2);font-size:18px;cursor:pointer;display:flex;align-items:center;justify-content:center;">✕</button>
+
+            <!-- 1. Header Banner Modal -->
+            <div style="position:relative;padding:48px 24px;text-align:center;background:#141619;overflow:hidden;">
+                <img src="/gambar/hero-banner.png" alt="Basecamp Rental Outdoor Semarang" style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover;opacity:0.32;">
+                <div style="position:absolute;inset:0;background:linear-gradient(180deg,rgba(20,22,25,0.72),rgba(30,32,36,0.92));"></div>
+                <div style="position:relative;z-index:10;max-width:620px;margin:0 auto;">
+                    <h2 style="margin:0;font-size:28px;font-weight:800;letter-spacing:0.06em;color:#E86C1F;">HUBUNGI KAMI</h2>
+                    <div style="margin:12px auto;width:48px;border-top:3px dotted #9ca3af;"></div>
+                    <p style="margin:0;font-size:14px;line-height:1.6;color:#f3f4f6;">Butuh konsultasi perlengkapan mendaki atau cek ketersediaan alat? Jangan ragu untuk menghubungi tim Basecamp kami.</p>
+                </div>
+            </div>
+
+            <!-- 2. Grid Informasi 3 Kolom -->
+            <style>
+                .contact-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); background:#26292E; }
+                .contact-col { padding:28px 22px; text-align:center; border-right:1px solid rgba(255,255,255,0.08); }
+                .contact-col:last-child { border-right:none; }
+                .contact-social { width:38px; height:38px; border-radius:9999px; background:#26292E; color:#d1d5db; display:inline-flex; align-items:center; justify-content:center; text-decoration:none; transition:all 0.2s; border:1px solid rgba(255,255,255,0.08); }
+                .contact-social:hover { background:#E86C1F; color:#fff; border-color:#E86C1F; transform:translateY(-2px); }
+                @media (max-width: 768px) {
+                    .contact-grid { grid-template-columns:1fr; }
+                    .contact-col { border-right:none; border-bottom:1px solid rgba(255,255,255,0.08); }
+                    .contact-col:last-child { border-bottom:none; }
+                }
+            </style>
+            <div class="contact-grid">
+                <div class="contact-col">
+                    <div style="color:#E86C1F;margin-bottom:12px;display:flex;justify-content:center;">
+                        <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg>
+                    </div>
+                    <h3 style="margin:0 0 8px;font-size:13px;font-weight:800;letter-spacing:0.05em;color:#fff;">KUNJUNGI BASECAMP</h3>
+                    <p style="margin:0 0 12px;font-size:12px;line-height:1.5;color:#9ca3af;">Datang langsung untuk cek fisik alat, fitting carrier, dan pengambilan barang sewaan.</p>
+                    <p style="margin:0;font-size:12px;font-weight:700;color:#E86C1F;line-height:1.5;">Jl. Pandanaran No. 112, Mugassari, Kec. Semarang Selatan, Kota Semarang 50249</p>
+                </div>
+
+                <div class="contact-col">
+                    <div style="color:#E86C1F;margin-bottom:12px;display:flex;justify-content:center;">
+                        <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z"/></svg>
+                    </div>
+                    <h3 style="margin:0 0 8px;font-size:13px;font-weight:800;letter-spacing:0.05em;color:#fff;">TELEPON &amp; WHATSAPP</h3>
+                    <p style="margin:0 0 12px;font-size:12px;line-height:1.5;color:#9ca3af;">Fast response setiap hari pukul 08.00 – 21.00 WIB untuk booking dan info stok.</p>
+                    <a href="https://wa.me/6281228904511" target="_blank" rel="noopener noreferrer" style="font-size:13px;font-weight:700;color:#E86C1F;text-decoration:none;">+62 812-2890-4511</a>
+                </div>
+
+                <div class="contact-col">
+                    <div style="color:#E86C1F;margin-bottom:12px;display:flex;justify-content:center;">
+                        <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"/><polyline points="22,6 12,13 2,6"/></svg>
+                    </div>
+                    <h3 style="margin:0 0 8px;font-size:13px;font-weight:800;letter-spacing:0.05em;color:#fff;">EMAIL KAMI</h3>
+                    <p style="margin:0 0 12px;font-size:12px;line-height:1.5;color:#9ca3af;">Untuk kerja sama komunitas pecinta alam, sewa rombongan, atau kritik &amp; saran.</p>
+                    <a href="mailto:halo@rentaloutdoorsemarang.id" style="font-size:12px;font-weight:700;color:#E86C1F;text-decoration:none;word-break:break-all;">halo@rentaloutdoorsemarang.id</a>
+                </div>
+            </div>
+
+            <!-- 3. Peta Lokasi Interaktif -->
+            <div style="width:100%;height:230px;background:#141619;">
+                <iframe
+                    title="Lokasi Basecamp Rental Outdoor Semarang"
+                    src="https://maps.google.com/maps?q=Jl.%20Pandanaran%20No.%20112,%20Semarang&t=&z=15&ie=UTF8&iwloc=&output=embed"
+                    width="100%"
+                    height="100%"
+                    style="border:0;display:block;"
+                    loading="lazy"
+                    referrerpolicy="no-referrer-when-downgrade">
+                </iframe>
+            </div>
+
+            <!-- 4. Footer Sosial Media Modal -->
+            <div style="background:#141619;padding:16px 24px;display:flex;justify-content:center;gap:14px;border-top:1px solid rgba(255,255,255,0.08);">
+                <a href="https://instagram.com" target="_blank" rel="noopener noreferrer" class="contact-social" aria-label="Instagram" title="Instagram">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="20" height="20" rx="5" ry="5"/><path d="M16 11.37A4 4 0 1 1 12.63 8 4 4 0 0 1 16 11.37z"/><line x1="17.5" y1="6.5" x2="17.51" y2="6.5"/></svg>
+                </a>
+                <a href="https://wa.me/6281228904511" target="_blank" rel="noopener noreferrer" class="contact-social" aria-label="WhatsApp" title="WhatsApp">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg>
+                </a>
+                <a href="https://tiktok.com" target="_blank" rel="noopener noreferrer" class="contact-social" aria-label="TikTok" title="TikTok">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 12a4 4 0 1 0 4 4V4a5 5 0 0 0 5 5"/></svg>
+                </a>
+                <a href="https://facebook.com" target="_blank" rel="noopener noreferrer" class="contact-social" aria-label="Facebook" title="Facebook">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 2h-3a5 5 0 0 0-5 5v3H7v4h3v8h4v-8h3l1-4h-4V7a1 1 0 0 1 1-1h3z"/></svg>
+                </a>
+            </div>
+        </div>
+    </div>
+
+    <!-- Cara Booking Modal -->
+    <div id="bookingGuideModal" onclick="if(event.target===this) toggleBookingGuideModal(false)" style="display:none;position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,0.72);backdrop-filter:blur(6px);align-items:center;justify-content:center;padding:16px;overflow-y:auto;">
+        <div style="position:relative;width:100%;max-width:780px;max-height:92vh;overflow-y:auto;border-radius:18px;background:#1E2024;color:#e5e7eb;box-shadow:0 25px 50px -12px rgba(0,0,0,0.6);border:1px solid #343840;padding:28px;">
+            <button type="button" onclick="toggleBookingGuideModal(false)" aria-label="Tutup" style="position:absolute;top:16px;right:16px;width:36px;height:36px;border-radius:9999px;background:#26292E;color:#fff;border:1px solid #343840;font-size:18px;cursor:pointer;display:flex;align-items:center;justify-content:center;">✕</button>
+
+            <!-- 1. Header Modal -->
+            <div style="margin-bottom:24px;padding-right:36px;">
+                <span style="display:inline-block;padding:4px 12px;border-radius:9999px;background:rgba(232,108,31,0.15);color:#E86C1F;font-size:11px;font-weight:800;letter-spacing:0.08em;border:1px solid rgba(232,108,31,0.3);">PANDUAN SEWA</span>
+                <h2 style="margin:10px 0 6px;font-size:24px;font-weight:800;color:#fff;">Cara Booking Alat Outdoor</h2>
+                <p style="margin:0;font-size:13px;line-height:1.5;color:#9ca3af;">Alur sewa harian di basecamp Semarang (perhitungan per 24 jam) — ambil langsung atau minta antar.</p>
+            </div>
+
+            <!-- 2. Langkah-Langkah Booking (2x2 Grid) -->
+            <style>
+                .guide-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:14px; margin-bottom:20px; }
+                .guide-card { background:#26292E; border:1px solid #343840; border-radius:14px; padding:18px; }
+                @media (max-width: 640px) { .guide-grid { grid-template-columns:1fr; } }
+            </style>
+            <div class="guide-grid">
+                <div class="guide-card">
+                    <div style="font-size:12px;font-weight:800;color:#E86C1F;margin-bottom:6px;">01 — PILIH TANGGAL &amp; ALAT</div>
+                    <p style="margin:0;font-size:12.5px;line-height:1.6;color:#d1d5db;">Tentukan tanggal pengambilan dan pengembalian (dihitung per 24 jam, misal ambil tanggal 22 dan kembali tanggal 23 = 1 hari sewa), lalu masukkan tenda, carrier, matras, atau alat masak ke Keranjang.</p>
+                </div>
+                <div class="guide-card">
+                    <div style="font-size:12px;font-weight:800;color:#E86C1F;margin-bottom:6px;">02 — CEK KERANJANG &amp; KONFIRMASI</div>
+                    <p style="margin:0;font-size:12.5px;line-height:1.6;color:#d1d5db;">Periksa kembali daftar barang, durasi sewa, dan opsi pengiriman (ambil di basecamp Semarang atau pengantaran area Semarang), lalu lanjutkan proses booking.</p>
+                </div>
+                <div class="guide-card">
+                    <div style="font-size:12px;font-weight:800;color:#E86C1F;margin-bottom:6px;">03 — VERIFIKASI IDENTITAS &amp; PEMBAYARAN</div>
+                    <p style="margin:0;font-size:12.5px;line-height:1.6;color:#d1d5db;">Lengkapi data penyewa dan jaminan identitas sesuai ketentuan basecamp (misalnya KTP/SIM asli yang masih berlaku), kemudian selesaikan pembayaran DP/pelunasan.</p>
+                </div>
+                <div class="guide-card">
+                    <div style="font-size:12px;font-weight:800;color:#E86C1F;margin-bottom:6px;">04 — PENGAMBILAN &amp; PENGEMBALIAN ALAT</div>
+                    <p style="margin:0;font-size:12.5px;line-height:1.6;color:#d1d5db;">Lakukan pengecekan kondisi alat bersama tim saat serah terima, gunakan perlengkapan dengan aman, dan kembalikan tepat waktu agar tidak terkena denda keterlambatan.</p>
+                </div>
+            </div>
+
+            <!-- 3. Catatan Penting & Tombol Aksi -->
+            <div style="background:#26292E;border:1px solid #343840;border-left:4px solid #E86C1F;border-radius:12px;padding:16px 18px;margin-bottom:20px;">
+                <p style="margin:0 0 8px;font-size:13px;font-weight:700;color:#fff;">Catatan Penting</p>
+                <ul style="margin:0;padding-left:18px;font-size:12.5px;line-height:1.6;color:#d1d5db;">
+                    <li>Durasi dihitung per 24 jam sejak waktu pengambilan.</li>
+                    <li>Wajib menjaga kebersihan dan keutuhan perlengkapan selama masa sewa.</li>
+                    <li>Ada pertanyaan stok atau sewa rombongan? Hubungi admin kami kapan saja.</li>
+                </ul>
+            </div>
+
+            <div style="display:flex;flex-wrap:wrap;gap:10px;justify-content:flex-end;">
+                <button type="button" onclick="toggleBookingGuideModal(false);toggleContactModal(true)" style="padding:10px 18px;border-radius:10px;background:#26292E;color:#e5e7eb;border:1px solid #343840;font-size:13px;font-weight:600;cursor:pointer;">Hubungi Admin</button>
+                <button type="button" onclick="toggleBookingGuideModal(false);goToSection('catalogSection')" style="padding:10px 20px;border-radius:10px;background:#E86C1F;color:#fff;border:none;font-size:13px;font-weight:700;cursor:pointer;">Lihat Katalog</button>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        function toggleBookingGuideModal(show) {
+            const modal = document.getElementById('bookingGuideModal');
+            if (!modal) return;
+            modal.style.display = show ? 'flex' : 'none';
+            document.body.style.overflow = show ? 'hidden' : '';
+        }
+        function toggleContactModal(show) {
+            const modal = document.getElementById('contactModal');
+            if (!modal) return;
+            modal.style.display = show ? 'flex' : 'none';
+            document.body.style.overflow = show ? 'hidden' : '';
+        }
+        document.addEventListener('keydown', function (e) {
+            if (e.key === 'Escape') {
+                toggleContactModal(false);
+                toggleBookingGuideModal(false);
+            }
+        });
     </script>
 </body>
 </html>
